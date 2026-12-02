@@ -65,6 +65,72 @@
       background-color: #218838;
       transform: scale(0.99);
     }
+    .ocr-tip {
+      font-size: 0.74rem;
+      color: #666;
+      margin-top: 6px;
+      line-height: 1.35;
+    }
+    /* プレビュー・範囲指定エリア */
+    .preview-area {
+      display: none;
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid #e2e6ea;
+    }
+    .preview-guide {
+      font-size: 0.76rem;
+      color: #0056b3;
+      background: #e9f5ff;
+      border-radius: 6px;
+      padding: 6px 8px;
+      margin-bottom: 8px;
+      line-height: 1.35;
+    }
+    .canvas-wrapper {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      background: #222;
+      border-radius: 8px;
+      overflow: hidden;
+      padding: 4px;
+    }
+    #previewCanvas {
+      display: block;
+      max-width: 100%;
+      max-height: 260px;
+      touch-action: none;
+      cursor: crosshair;
+      border-radius: 4px;
+    }
+    .ocr-tools {
+      display: flex;
+      gap: 6px;
+      margin-top: 8px;
+      flex-wrap: wrap;
+    }
+    .btn-tool {
+      flex: 1;
+      min-width: 90px;
+      padding: 8px 6px;
+      font-size: 0.78rem;
+      font-weight: bold;
+      color: #333;
+      background-color: #fff;
+      border: 1px solid #ced4da;
+      border-radius: 6px;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+    .btn-tool:active:not(:disabled) {
+      background-color: #e9ecef;
+    }
+    .btn-tool:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
     .ocr-status {
       margin-top: 10px;
       font-size: 0.85rem;
@@ -134,6 +200,16 @@
       max-height: 140px;
       overflow-y: auto;
       margin: 6px 0 0 0;
+    }
+    .processed-preview {
+      margin-top: 8px;
+      max-width: 100%;
+      max-height: 160px;
+      object-fit: contain;
+      border: 1px solid #ddd;
+      border-radius: 4px;
+      background: #fff;
+      display: block;
     }
 
     .form-group {
@@ -307,6 +383,20 @@
   <div class="ocr-box">
     <label for="receiptInput" class="btn-camera">📷 レシートを撮る / 画像を選ぶ</label>
     <input type="file" id="receiptInput" accept="image/*" hidden>
+    <div class="ocr-tip">💡 明るく真上から・合計金額が大きく写るように撮ると精度が上がります</div>
+
+    <!-- プレビュー＆範囲指定・回転 -->
+    <div class="preview-area" id="previewArea">
+      <div class="preview-guide">✂️ ズレた場合は、下の画像で<strong>「合計金額」の周辺を指で囲む</strong>と高精度で再読取します</div>
+      <div class="canvas-wrapper">
+        <canvas id="previewCanvas"></canvas>
+      </div>
+      <div class="ocr-tools">
+        <button type="button" class="btn-tool" id="btnRotate">↻ 90°回転</button>
+        <button type="button" class="btn-tool" id="btnFilter">🎨 自動モード</button>
+        <button type="button" class="btn-tool" id="btnResetCrop" style="display:none;">↺ 全体に戻す</button>
+      </div>
+    </div>
 
     <div class="ocr-status" id="ocrStatus">
       <div id="ocrStatusText">画像を準備しています...</div>
@@ -321,8 +411,9 @@
     </div>
 
     <details class="ocr-raw" id="ocrRawBox">
-      <summary>読み取った文字を確認する</summary>
+      <summary>読み取った文字・補正画像を確認する</summary>
       <pre id="ocrRawText"></pre>
+      <img id="processedPreviewImg" class="processed-preview" alt="補正後の画像">
     </details>
   </div>
 
@@ -422,14 +513,288 @@
 <script>
   let lastShareText = '';
 
-  // ファイル選択時にOCRを実行
+  // OCR状態管理
+  let ocrWorker = null;
+  let currentLogger = null;
+  let isOcrRunning = false;
+  let baseCanvas = null;       // 元画像を適切に縮小保持するCanvas
+  let rotatedCanvas = null;    // 回転適用済みのCanvas
+  let currentRotation = 0;     // 0, 90, 180, 270
+  let cropRect = null;         // { x, y, w, h } (0..1 の正規化座標) or null
+  let filterMode = 'auto';     // 'auto' | 'binary' | 'soft'
+
+  // ドラッグ選択用
+  let isDragging = false;
+  let dragStart = null;
+  let dragCurrent = null;
+
   const receiptInput = document.getElementById('receiptInput');
+  const previewArea = document.getElementById('previewArea');
+  const previewCanvas = document.getElementById('previewCanvas');
+  const btnRotate = document.getElementById('btnRotate');
+  const btnFilter = document.getElementById('btnFilter');
+  const btnResetCrop = document.getElementById('btnResetCrop');
+
   receiptInput.addEventListener('click', function() {
     this.value = '';
   });
+
   receiptInput.addEventListener('change', async function(e) {
     const file = e.target.files[0];
     if (!file) return;
+
+    try {
+      baseCanvas = await loadImageToBaseCanvas(file);
+      currentRotation = 0;
+      cropRect = null;
+      filterMode = 'auto';
+      updateFilterButtonLabel();
+      btnResetCrop.style.display = 'none';
+
+      buildRotatedCanvas();
+      previewArea.style.display = 'block';
+      renderPreviewCanvas();
+
+      await executeOcr();
+    } catch (err) {
+      console.error(err);
+      document.getElementById('ocrStatus').style.display = 'block';
+      document.getElementById('ocrStatusText').textContent = '画像の読み込みに失敗しました。別の画像でお試しください。';
+    }
+  });
+
+  // 90度回転
+  btnRotate.addEventListener('click', async () => {
+    if (!baseCanvas || isOcrRunning) return;
+    currentRotation = (currentRotation + 90) % 360;
+    cropRect = null;
+    btnResetCrop.style.display = 'none';
+    buildRotatedCanvas();
+    renderPreviewCanvas();
+    await executeOcr();
+  });
+
+  // フィルターモード切替
+  btnFilter.addEventListener('click', async () => {
+    if (!baseCanvas || isOcrRunning) return;
+    const modes = ['auto', 'binary', 'soft'];
+    const nextIdx = (modes.indexOf(filterMode) + 1) % modes.length;
+    filterMode = modes[nextIdx];
+    updateFilterButtonLabel();
+    await executeOcr();
+  });
+
+  // 全体に戻す
+  btnResetCrop.addEventListener('click', async () => {
+    if (!baseCanvas || isOcrRunning) return;
+    cropRect = null;
+    btnResetCrop.style.display = 'none';
+    renderPreviewCanvas();
+    await executeOcr();
+  });
+
+  function updateFilterButtonLabel() {
+    const labels = {
+      auto: '🎨 自動モード',
+      binary: '🎨 くっきり白黒',
+      soft: '🎨 薄字・カラー用'
+    };
+    btnFilter.textContent = labels[filterMode];
+  }
+
+  // ポインターイベントで範囲選択
+  previewCanvas.addEventListener('pointerdown', (e) => {
+    if (!rotatedCanvas || isOcrRunning) return;
+    e.preventDefault();
+    previewCanvas.setPointerCapture(e.pointerId);
+    const pt = getCanvasPoint(e);
+    isDragging = true;
+    dragStart = pt;
+    dragCurrent = pt;
+    renderPreviewCanvas();
+  });
+
+  previewCanvas.addEventListener('pointermove', (e) => {
+    if (!isDragging) return;
+    e.preventDefault();
+    dragCurrent = getCanvasPoint(e);
+    renderPreviewCanvas();
+  });
+
+  previewCanvas.addEventListener('pointerup', async (e) => {
+    if (!isDragging) return;
+    e.preventDefault();
+    isDragging = false;
+    try { previewCanvas.releasePointerCapture(e.pointerId); } catch (_) {}
+
+    const endPt = getCanvasPoint(e);
+    const x1 = Math.min(dragStart.x, endPt.x);
+    const y1 = Math.min(dragStart.y, endPt.y);
+    const x2 = Math.max(dragStart.x, endPt.x);
+    const y2 = Math.max(dragStart.y, endPt.y);
+    const w = x2 - x1;
+    const h = y2 - y1;
+
+    dragStart = null;
+    dragCurrent = null;
+
+    // 表示サイズに対して一定以上ドラッグされた場合のみ範囲確定
+    const minPx = Math.min(previewCanvas.width, previewCanvas.height) * 0.06;
+    if (w > Math.max(20, minPx) && h > Math.max(15, minPx)) {
+      cropRect = {
+        x: Math.max(0, x1 / previewCanvas.width),
+        y: Math.max(0, y1 / previewCanvas.height),
+        w: Math.min(1, w / previewCanvas.width),
+        h: Math.min(1, h / previewCanvas.height)
+      };
+      btnResetCrop.style.display = 'inline-block';
+      renderPreviewCanvas();
+      await executeOcr();
+    } else {
+      renderPreviewCanvas();
+    }
+  });
+
+  previewCanvas.addEventListener('pointercancel', () => {
+    isDragging = false;
+    dragStart = null;
+    dragCurrent = null;
+    renderPreviewCanvas();
+  });
+
+  function getCanvasPoint(e) {
+    const rect = previewCanvas.getBoundingClientRect();
+    const scaleX = previewCanvas.width / rect.width;
+    const scaleY = previewCanvas.height / rect.height;
+    return {
+      x: Math.max(0, Math.min(previewCanvas.width, (e.clientX - rect.left) * scaleX)),
+      y: Math.max(0, Math.min(previewCanvas.height, (e.clientY - rect.top) * scaleY))
+    };
+  }
+
+  // 画像を長辺最大2400pxで読み込み（省メモリ＆高解像度維持）
+  function loadImageToBaseCanvas(file) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      const url = URL.createObjectURL(file);
+      img.onload = () => {
+        URL.revokeObjectURL(url);
+        const MAX_LONG_EDGE = 2400;
+        let width = img.width;
+        let height = img.height;
+
+        if (width > MAX_LONG_EDGE || height > MAX_LONG_EDGE) {
+          if (width >= height) {
+            height = Math.round((height * MAX_LONG_EDGE) / width);
+            width = MAX_LONG_EDGE;
+          } else {
+            width = Math.round((width * MAX_LONG_EDGE) / height);
+            height = MAX_LONG_EDGE;
+          }
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas);
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        reject(new Error('Image load failed'));
+      };
+      img.src = url;
+    });
+  }
+
+  // 回転済みCanvasを生成
+  function buildRotatedCanvas() {
+    if (!baseCanvas) return;
+    const swap = currentRotation === 90 || currentRotation === 270;
+    const w = swap ? baseCanvas.height : baseCanvas.width;
+    const h = swap ? baseCanvas.width : baseCanvas.height;
+
+    rotatedCanvas = document.createElement('canvas');
+    rotatedCanvas.width = w;
+    rotatedCanvas.height = h;
+    const ctx = rotatedCanvas.getContext('2d');
+    ctx.save();
+    ctx.translate(w / 2, h / 2);
+    ctx.rotate((currentRotation * Math.PI) / 180);
+    ctx.drawImage(baseCanvas, -baseCanvas.width / 2, -baseCanvas.height / 2);
+    ctx.restore();
+  }
+
+  // プレビューCanvas描画（選択範囲オーバーレイ含む）
+  function renderPreviewCanvas() {
+    if (!rotatedCanvas) return;
+    const MAX_PREVIEW_W = 600;
+    const scale = Math.min(1, MAX_PREVIEW_W / rotatedCanvas.width);
+    const pw = Math.round(rotatedCanvas.width * scale);
+    const ph = Math.round(rotatedCanvas.height * scale);
+
+    previewCanvas.width = pw;
+    previewCanvas.height = ph;
+    const ctx = previewCanvas.getContext('2d');
+    ctx.drawImage(rotatedCanvas, 0, 0, pw, ph);
+
+    let activeBox = null;
+    if (isDragging && dragStart && dragCurrent) {
+      activeBox = {
+        x: Math.min(dragStart.x, dragCurrent.x),
+        y: Math.min(dragStart.y, dragCurrent.y),
+        w: Math.abs(dragCurrent.x - dragStart.x),
+        h: Math.abs(dragCurrent.y - dragStart.y)
+      };
+    } else if (cropRect) {
+      activeBox = {
+        x: cropRect.x * pw,
+        y: cropRect.y * ph,
+        w: cropRect.w * pw,
+        h: cropRect.h * ph
+      };
+    }
+
+    if (activeBox && activeBox.w > 2 && activeBox.h > 2) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.48)';
+      ctx.beginPath();
+      ctx.rect(0, 0, pw, ph);
+      ctx.rect(activeBox.x, activeBox.y, activeBox.w, activeBox.h);
+      ctx.fill('evenodd');
+
+      ctx.strokeStyle = '#00ff88';
+      ctx.lineWidth = 2.5;
+      ctx.strokeRect(activeBox.x, activeBox.y, activeBox.w, activeBox.h);
+      ctx.restore();
+    }
+  }
+
+  // Tesseract Worker シングルトン取得
+  async function getOcrWorker() {
+    if (ocrWorker) return ocrWorker;
+    ocrWorker = await Tesseract.createWorker(['jpn', 'eng'], 1, {
+      logger: m => {
+        if (currentLogger) currentLogger(m);
+      }
+    });
+    await ocrWorker.setParameters({
+      tessedit_pageseg_mode: Tesseract.PSM?.SINGLE_BLOCK ?? '6',
+      preserve_interword_spaces: '1',
+      user_defined_dpi: '300'
+    });
+    return ocrWorker;
+  }
+
+  // OCR実行メイン関数
+  async function executeOcr() {
+    if (!rotatedCanvas || isOcrRunning) return;
+
+    isOcrRunning = true;
+    setToolsDisabled(true);
 
     const statusEl = document.getElementById('ocrStatus');
     const statusTextEl = document.getElementById('ocrStatusText');
@@ -439,51 +804,79 @@
 
     statusEl.style.display = 'block';
     candidatesEl.style.display = 'none';
-    rawBoxEl.style.display = 'none';
     progressEl.style.width = '5%';
-    statusTextEl.textContent = '画像を読み取りやすい形に整えています...';
+    statusTextEl.textContent = '画像をくっきり補正しています...';
 
-    let worker = null;
     try {
-      // スマホの高解像度写真を縮小・白黒強調して精度と速度を上げる
-      const processedDataUrl = await preprocessImage(file);
+      const isCropped = cropRect !== null;
 
-      statusTextEl.textContent = '文字認識エンジンを準備中（初回のみ数秒かかります）...';
-      worker = await Tesseract.createWorker('jpn+eng', 1, {
-        logger: m => {
-          if (m.status === 'loading language traineddata') {
-            statusTextEl.textContent = '日本語データをダウンロード中...';
-            progressEl.style.width = Math.max(15, Math.round(m.progress * 40)) + '%';
-          } else if (m.status === 'recognizing text') {
-            const pct = Math.round(m.progress * 100);
-            statusTextEl.textContent = `レシートを読み取り中... ${pct}%`;
-            progressEl.style.width = Math.max(40, pct) + '%';
-          }
+      // 1回目の前処理（auto / binary は適応的二値化、soft はソフト強調）
+      const primaryMode = filterMode === 'soft' ? 'soft' : 'binary';
+      const primaryDataUrl = createProcessedImage(primaryMode);
+      document.getElementById('processedPreviewImg').src = primaryDataUrl;
+
+      statusTextEl.textContent = ocrWorker
+        ? 'レシートを読み取り中...'
+        : '文字認識エンジンを準備中（初回のみ数秒かかります）...';
+
+      currentLogger = (m) => {
+        if (m.status === 'loading language traineddata') {
+          statusTextEl.textContent = '日本語データをダウンロード中...';
+          progressEl.style.width = Math.max(15, Math.round(m.progress * 45)) + '%';
+        } else if (m.status === 'recognizing text') {
+          const pct = Math.round(m.progress * 100);
+          statusTextEl.textContent = `レシートを読み取り中... ${pct}%`;
+          progressEl.style.width = Math.max(45, pct) + '%';
         }
+      };
+
+      const worker = await getOcrWorker();
+      await worker.setParameters({
+        tessedit_pageseg_mode: Tesseract.PSM?.SINGLE_BLOCK ?? '6',
+        preserve_interword_spaces: '1',
+        user_defined_dpi: '300'
       });
 
-      const { data: { text } } = await worker.recognize(processedDataUrl);
-      progressEl.style.width = '100%';
+      let result = await worker.recognize(primaryDataUrl);
+      let text = result.data.text || '';
+      let extracted = extractTotalFromReceipt(text, isCropped);
 
-      // 生テキストを表示用に保存
+      // 自動モードで合計（または候補）が取れなかった場合、薄字・カラー用＋自動レイアウトで再挑戦
+      if (filterMode === 'auto' && extracted.bestAmount === null) {
+        statusTextEl.textContent = '別の補正方法で再チェックしています...';
+        progressEl.style.width = '60%';
+        const fallbackDataUrl = createProcessedImage('soft');
+        await worker.setParameters({
+          tessedit_pageseg_mode: Tesseract.PSM?.AUTO ?? '3',
+          preserve_interword_spaces: '1',
+          user_defined_dpi: '300'
+        });
+        const fallbackRes = await worker.recognize(fallbackDataUrl);
+        const fallbackText = fallbackRes.data.text || '';
+        const fallbackExtracted = extractTotalFromReceipt(fallbackText, isCropped);
+
+        if (fallbackExtracted.bestAmount !== null || fallbackExtracted.candidates.length > extracted.candidates.length) {
+          text = fallbackText;
+          extracted = fallbackExtracted;
+          document.getElementById('processedPreviewImg').src = fallbackDataUrl;
+        }
+      }
+
+      progressEl.style.width = '100%';
       document.getElementById('ocrRawText').textContent = text.trim() || '(文字を読み取れませんでした)';
       rawBoxEl.style.display = 'block';
 
-      // 合計金額と候補を抽出
-      const { bestAmount, candidates } = extractTotalFromReceipt(text);
-
-      if (bestAmount !== null) {
-        document.getElementById('total').value = bestAmount;
-        statusTextEl.textContent = `読み取り完了！ ${bestAmount.toLocaleString()}円 を入力しました（違う場合は修正してください）`;
+      if (extracted.bestAmount !== null) {
+        document.getElementById('total').value = extracted.bestAmount;
+        statusTextEl.textContent = `読み取り完了！ ${extracted.bestAmount.toLocaleString()}円 を入力しました（違う場合は候補から選ぶか範囲を囲んでください）`;
       } else {
-        statusTextEl.textContent = '合計金額を自動判定できませんでした。手入力するか下の候補をご確認ください。';
+        statusTextEl.textContent = '合計金額を自動判定できませんでした。合計周辺を指で囲むか、手入力してください。';
       }
 
-      // 候補チップを表示
-      if (candidates.length > 0) {
+      if (extracted.candidates.length > 0) {
         const chipList = document.getElementById('chipList');
         chipList.innerHTML = '';
-        candidates.forEach(amount => {
+        extracted.candidates.forEach(amount => {
           const btn = document.createElement('button');
           btn.type = 'button';
           btn.className = 'chip';
@@ -495,111 +888,299 @@
         });
         candidatesEl.style.display = 'block';
       }
-
     } catch (err) {
       console.error(err);
       statusTextEl.textContent = '読み取りに失敗しました。明るい場所で撮り直すか、手入力してください。';
+      if (ocrWorker) {
+        try { await ocrWorker.terminate(); } catch (_) {}
+        ocrWorker = null;
+      }
     } finally {
-      if (worker) {
-        await worker.terminate();
+      currentLogger = null;
+      isOcrRunning = false;
+      setToolsDisabled(false);
+    }
+  }
+
+  function setToolsDisabled(disabled) {
+    btnRotate.disabled = disabled;
+    btnFilter.disabled = disabled;
+    btnResetCrop.disabled = disabled;
+  }
+
+  // 画像切り抜き・拡大縮小・シャープ化・適応的二値化・白余白追加
+  function createProcessedImage(mode) {
+    const srcW = rotatedCanvas.width;
+    const srcH = rotatedCanvas.height;
+
+    const sx = cropRect ? Math.floor(cropRect.x * srcW) : 0;
+    const sy = cropRect ? Math.floor(cropRect.y * srcH) : 0;
+    const sw = cropRect ? Math.max(10, Math.floor(cropRect.w * srcW)) : srcW;
+    const sh = cropRect ? Math.max(10, Math.floor(cropRect.h * srcH)) : srcH;
+
+    // 文字が小さすぎないように適切にリサイズ（切り抜き時は拡大も行う）
+    let targetW = sw;
+    let targetH = sh;
+
+    if (cropRect) {
+      // 切り抜き領域は文字が小さくならないよう最低幅700px・最低高さ180pxを目標に拡大（最大1600px）
+      const scaleUp = Math.min(3.0, Math.max(1, 750 / sw, 180 / sh));
+      targetW = Math.round(sw * scaleUp);
+      targetH = Math.round(sh * scaleUp);
+      const maxEdge = 1600;
+      if (targetW > maxEdge || targetH > maxEdge) {
+        const down = maxEdge / Math.max(targetW, targetH);
+        targetW = Math.round(targetW * down);
+        targetH = Math.round(targetH * down);
+      }
+    } else {
+      // 全体画像：横幅を最大1400pxに抑えつつ、縦長レシートでも横が潰れないようにする
+      const maxW = 1400;
+      const maxH = 2400;
+      const scale = Math.min(1, maxW / sw, maxH / sh);
+      targetW = Math.round(sw * scale);
+      targetH = Math.round(sh * scale);
+    }
+
+    const workCanvas = document.createElement('canvas');
+    workCanvas.width = targetW;
+    workCanvas.height = targetH;
+    const wCtx = workCanvas.getContext('2d');
+    wCtx.imageSmoothingEnabled = true;
+    wCtx.imageSmoothingQuality = 'high';
+    wCtx.drawImage(rotatedCanvas, sx, sy, sw, sh, 0, 0, targetW, targetH);
+
+    const imgData = wCtx.getImageData(0, 0, targetW, targetH);
+    const data = imgData.data;
+    const len = targetW * targetH;
+    const gray = new Uint8ClampedArray(len);
+
+    // 1. グレースケール化
+    for (let i = 0; i < len; i++) {
+      const idx = i * 4;
+      gray[i] = Math.round(0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2]);
+    }
+
+    // 2. 軽めのシャープ化（ボケや感熱紙のかすれ対策）
+    const sharpened = applySharpen(gray, targetW, targetH, 0.35);
+
+    let finalGray;
+    if (mode === 'binary') {
+      // 3a. 適応的二値化（Bradley-Roth法：影・照明ムラ除去）
+      finalGray = applyAdaptiveThreshold(sharpened, targetW, targetH);
+    } else {
+      // 3b. ソフト強調（薄字・カラー背景向けパーセンタイルコントラスト強調）
+      finalGray = applySoftContrast(sharpened, len);
+    }
+
+    for (let i = 0; i < len; i++) {
+      const idx = i * 4;
+      const v = finalGray[i];
+      data[idx] = data[idx + 1] = data[idx + 2] = v;
+      data[idx + 3] = 255;
+    }
+    wCtx.putImageData(imgData, 0, 0);
+
+    // 4. Tesseract認識安定化のため、周囲に白い余白（24px）を追加しPNGで出力
+    const PAD = 24;
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = targetW + PAD * 2;
+    outCanvas.height = targetH + PAD * 2;
+    const oCtx = outCanvas.getContext('2d');
+    oCtx.fillStyle = '#ffffff';
+    oCtx.fillRect(0, 0, outCanvas.width, outCanvas.height);
+    oCtx.drawImage(workCanvas, PAD, PAD);
+
+    return outCanvas.toDataURL('image/png');
+  }
+
+  // 3x3 シャープ化フィルタ
+  function applySharpen(src, w, h, amount) {
+    const out = new Uint8ClampedArray(src.length);
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        if (x === 0 || y === 0 || x === w - 1 || y === h - 1) {
+          out[row + x] = src[row + x];
+          continue;
+        }
+        const center = src[row + x];
+        const neighbors = src[row - w + x] + src[row + w + x] + src[row + x - 1] + src[row + x + 1];
+        const val = center * (1 + 4 * amount) - neighbors * amount;
+        out[row + x] = val < 0 ? 0 : (val > 255 ? 255 : val);
       }
     }
-  });
+    return out;
+  }
 
-  // 画像をリサイズ＆コントラスト強調する関数
-  function preprocessImage(file) {
-    return new Promise((resolve, reject) => {
-      const img = new Image();
-      const url = URL.createObjectURL(file);
-      img.onload = () => {
-        URL.revokeObjectURL(url);
-        const MAX_SIZE = 1200;
-        let width = img.width;
-        let height = img.height;
+  // 積分画像を用いた高速適応的二値化（Bradley-Roth法）
+  function applyAdaptiveThreshold(gray, w, h) {
+    const integral = new Float64Array(w * h);
+    for (let y = 0; y < h; y++) {
+      let rowSum = 0;
+      const rowOffset = y * w;
+      for (let x = 0; x < w; x++) {
+        rowSum += gray[rowOffset + x];
+        integral[rowOffset + x] = y === 0 ? rowSum : integral[(y - 1) * w + x] + rowSum;
+      }
+    }
 
-        if (width > MAX_SIZE || height > MAX_SIZE) {
-          if (width > height) {
-            height = Math.round((height * MAX_SIZE) / width);
-            width = MAX_SIZE;
-          } else {
-            width = Math.round((width * MAX_SIZE) / height);
-            height = MAX_SIZE;
-          }
-        }
+    const out = new Uint8ClampedArray(w * h);
+    const s = Math.max(10, Math.min(36, Math.floor(Math.min(w, h) / 18)));
+    const t = 0.11;     // 周辺平均より11%以上暗ければ文字とみなす
+    const minDiff = 7;  // 白紙部分の細かなノイズ除去用
 
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, 0, 0, width, height);
+    for (let y = 0; y < h; y++) {
+      const y1 = Math.max(0, y - s);
+      const y2 = Math.min(h - 1, y + s);
+      const y1Prev = y1 > 0 ? (y1 - 1) * w : -1;
+      const y2Row = y2 * w;
+      const rowOffset = y * w;
 
-        // グレースケール化とコントラスト強調
-        const imageData = ctx.getImageData(0, 0, width, height);
-        const data = imageData.data;
-        const contrast = 1.35;
-        for (let i = 0; i < data.length; i += 4) {
-          const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-          let adjusted = ((gray - 128) * contrast) + 128;
-          adjusted = Math.max(0, Math.min(255, adjusted));
-          data[i] = data[i + 1] = data[i + 2] = adjusted;
-        }
-        ctx.putImageData(imageData, 0, 0);
+      for (let x = 0; x < w; x++) {
+        const x1 = Math.max(0, x - s);
+        const x2 = Math.min(w - 1, x + s);
+        const count = (x2 - x1 + 1) * (y2 - y1 + 1);
 
-        resolve(canvas.toDataURL('image/jpeg', 0.9));
-      };
-      img.onerror = reject;
-      img.src = url;
-    });
+        let sum = integral[y2Row + x2];
+        if (y1Prev >= 0) sum -= integral[y1Prev + x2];
+        if (x1 > 0) sum -= integral[y2Row + (x1 - 1)];
+        if (y1Prev >= 0 && x1 > 0) sum += integral[y1Prev + (x1 - 1)];
+
+        const mean = sum / count;
+        const val = gray[rowOffset + x];
+        out[rowOffset + x] = (val < mean * (1 - t) && (mean - val) > minDiff) ? 0 : 255;
+      }
+    }
+    return out;
+  }
+
+  // パーセンタイル基準のコントラスト強調
+  function applySoftContrast(gray, len) {
+    const hist = new Uint32Array(256);
+    for (let i = 0; i < len; i++) hist[gray[i]]++;
+
+    const lowCut = len * 0.02;
+    const highCut = len * 0.90;
+    let sum = 0;
+    let minV = 0;
+    let maxV = 255;
+
+    for (let i = 0; i < 256; i++) {
+      sum += hist[i];
+      if (sum >= lowCut) { minV = i; break; }
+    }
+    sum = 0;
+    for (let i = 0; i < 256; i++) {
+      sum += hist[i];
+      if (sum >= highCut) { maxV = i; break; }
+    }
+
+    const range = Math.max(30, maxV - minV);
+    const out = new Uint8ClampedArray(len);
+    for (let i = 0; i < len; i++) {
+      let v = ((gray[i] - minV) * 255) / range;
+      out[i] = v < 0 ? 0 : (v > 255 ? 255 : Math.round(v));
+    }
+    return out;
+  }
+
+  // 金額トークン内のOCR誤認文字を数字に補正
+  function normalizeAmountToken(token) {
+    return token
+      .replace(/[Oo〇]/g, '0')
+      .replace(/[Il|｜]/g, '1')
+      .replace(/[Zz]/g, '2')
+      .replace(/[Ss]/g, '5')
+      .replace(/[Bb]/g, '8');
   }
 
   // レシートテキストから合計金額を推測する関数
-  function extractTotalFromReceipt(rawText) {
-    // 全角数字・記号を半角に正規化
-    let text = rawText.replace(/[０-９]/g, s => String.fromCharCode(s.charCodeAt(0) - 0xFEE0));
-    text = text.replace(/[，]/g, ',').replace(/[￥]/g, '¥');
+  function extractTotalFromReceipt(rawText, isCropped = false) {
+    // 全角英数字・記号を半角に正規化
+    let text = rawText.replace(/[０-９Ａ-Ｚａ-ｚ]/g, s => String.fromCharCode(s.charCodeAt(0) - 0xFEE0));
+    text = text
+      .replace(/[，、]/g, ',')
+      .replace(/[．]/g, '.')
+      .replace(/[￥半羊]/g, '¥')
+      .replace(/[：]/g, ':');
 
-    const lines = text.split(/\r?\n/);
-    const ignorePattern = /お釣|釣銭|おつり|お預|預り|預かり|TEL|電話|FAX|〒|No\.|レジ|伝票|ポイント|残高/i;
-    const totalKeyPattern = /税込合計|お買上計|お会計|請求金額|合\s*計|現\s*計|クレジット/;
-    const subKeyPattern = /小\s*計|計/;
+    const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
 
-    let priority1 = []; // 「合計」行から見つかった金額
+    const ignorePattern = /お釣|釣銭|おつり|おあず|お預|預り|預かり|お類り|返金|TEL|電話|FAX|〒|No\.|レジ|伝票|ポイント|残高|チャージ|登録番号|T\d{13}|消費税|内税|外税|対象|課税|非課税/i;
+    const totalKeyPattern = /税込合計|総合計|お買上計|お買上げ|お会計|ご請求|請求金額|請求計|合\s*計|言\s*十|合\s*言\s*十|現\s*計|クレジット|TOTAL/i;
+    const subKeyPattern = /小\s*計|合計?額|計/;
+
+    let priority1 = []; // 「合計」行（またはその直後行）から見つかった金額
     let priority2 = []; // 「小計・計」行から見つかった金額
     let others = [];    // その他の行の金額
 
-    for (const rawLine of lines) {
-      // 日付・時刻・電話番号っぽい文字列を除去
-      let line = rawLine
-        .replace(/\d{2,4}[\/\-\.年]\d{1,2}[\/\-\.月]\d{1,2}日?/g, ' ')
-        .replace(/\d{1,2}:\d{2}/g, ' ')
-        .replace(/0\d{1,4}-\d{1,4}-\d{3,4}/g, ' ');
+    let expectTotalNextLines = 0; // 合計キーワードだけで金額が次の行にズレた場合用
 
-      if (ignorePattern.test(line)) continue;
+    for (const rawLine of lines) {
+      // 日付・時刻・電話番号・インボイス番号等を除去
+      let line = rawLine
+        .replace(/\bT\d{13}\b/gi, ' ')
+        .replace(/\d{2,4}[\/\-\.年]\d{1,2}[\/\-\.月]\d{1,2}日?/g, ' ')
+        .replace(/\d{1,2}:\d{2}(?::\d{2})?/g, ' ')
+        .replace(/0\d{1,4}[-\s]\d{1,4}[-\s]\d{3,4}/g, ' ');
+
+      if (ignorePattern.test(line)) {
+        expectTotalNextLines = 0;
+        continue;
+      }
 
       // カンマ前後の不自然な空白を詰める（例: "12, 340" -> "12,340"）
-      line = line.replace(/,\s+/g, ',');
+      line = line.replace(/,\s+/g, ',').replace(/\s+,/g, ',');
 
-      // 金額らしい数値を抽出（3桁〜7桁、カンマ区切り対応）
-      const matches = line.match(/(?:¥\s*)?(?:\d{1,3}(?:,\d{3})+|\d{3,6})(?:\s*円)?/g);
-      if (!matches) continue;
+      // 金額らしい桁区切りのピリオド/中黒をカンマに補正（例: "12.340" -> "12,340"）
+      line = line.replace(/(\d{1,3})[\.・](\d{3})(?!\d)/g, '$1,$2');
+
+      // ¥や円に隣接したOCR誤認文字（O->0, l->1等）を含む数値候補も抽出
+      const rawMatches = line.match(/(?:[¥\\Y]\s*)?[0-9OoIlSBZz][0-9OoIlSBZz,]*(?:\s*円)?[*※\-]?/g);
 
       const amounts = [];
-      for (const m of matches) {
-        // 郵便番号や長いコード類を除外しつつ数値化
-        const num = parseInt(m.replace(/[^\d]/g, ''), 10);
-        if (!isNaN(num) && num >= 100 && num <= 500000) {
-          amounts.push(num);
+      if (rawMatches) {
+        for (const m of rawMatches) {
+          const hasCurrencyMark = /[¥\\円,]/.test(m);
+          // 通貨記号・カンマがない純粋な英字混じり文字列は誤爆防止でスキップ
+          if (!hasCurrencyMark && /[A-Za-z]/.test(m)) continue;
+
+          const cleaned = normalizeAmountToken(m).replace(/[^\d]/g, '');
+          if (!cleaned) continue;
+
+          // 8桁以上のコード類（JANコード等）は除外
+          if (cleaned.length >= 8) continue;
+
+          const num = parseInt(cleaned, 10);
+          const minVal = isCropped ? 1 : 100;
+          if (!isNaN(num) && num >= minVal && num <= 1000000) {
+            amounts.push(num);
+          }
         }
       }
-      if (amounts.length === 0) continue;
 
-      const maxInLine = Math.max(...amounts);
-      if (totalKeyPattern.test(line)) {
-        priority1.push(maxInLine);
-      } else if (subKeyPattern.test(line)) {
-        priority2.push(maxInLine);
+      const isTotalLine = totalKeyPattern.test(line);
+      const isSubLine = subKeyPattern.test(line);
+
+      if (amounts.length > 0) {
+        const maxInLine = Math.max(...amounts);
+        if (isTotalLine || expectTotalNextLines > 0) {
+          priority1.push(maxInLine);
+          expectTotalNextLines = 0;
+        } else if (isSubLine) {
+          priority2.push(maxInLine);
+          expectTotalNextLines = 0;
+        } else {
+          others.push(...amounts);
+        }
       } else {
-        others.push(...amounts);
+        // 「合計」の文字だけがあって数字が別ブロックで次行に落ちているケースに対応
+        if (isTotalLine) {
+          expectTotalNextLines = 2;
+        } else if (expectTotalNextLines > 0) {
+          expectTotalNextLines--;
+        }
       }
     }
 
@@ -612,9 +1193,9 @@
       bestAmount = Math.max(...others);
     }
 
-    // 候補を重複なしで大きい順に最大5件までまとめる
+    // 候補を重複なしで大きい順に最大6件までまとめる
     const allSet = new Set([...priority1, ...priority2, ...others]);
-    const candidates = Array.from(allSet).sort((a, b) => b - a).slice(0, 5);
+    const candidates = Array.from(allSet).sort((a, b) => b - a).slice(0, 6);
 
     return { bestAmount, candidates };
   }
