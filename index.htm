@@ -2,39 +2,144 @@
 <html lang="ja">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>割り勘計算機（傾斜配分つき）</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="割り勘計算">
+  <meta name="theme-color" content="#007bff">
+  <title>割り勘計算機（レシート読取つき）</title>
+  <!-- 無料OCRライブラリ Tesseract.js v5 -->
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
   <style>
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Hiragino Sans", sans-serif;
       background-color: #f4f7f6;
-      display: flex;
-      justify-content: center;
-      align-items: center;
-      min-height: 100vh;
       margin: 0;
       padding: 16px;
-      box-sizing: border-box;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+      min-height: 100vh;
     }
     .container {
       background: #fff;
-      padding: 24px 28px;
-      border-radius: 12px;
-      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
+      padding: 20px;
+      border-radius: 16px;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
       width: 100%;
-      max-width: 420px;
+      max-width: 440px;
+      margin-top: 8px;
     }
     h1 {
-      font-size: 1.4rem;
+      font-size: 1.3rem;
       text-align: center;
       color: #333;
-      margin-top: 0;
-      margin-bottom: 20px;
+      margin: 0 0 16px 0;
     }
+    /* レシート読み取りエリア */
+    .ocr-box {
+      background-color: #f8f9fa;
+      border: 1px dashed #b8c4d0;
+      border-radius: 12px;
+      padding: 14px;
+      margin-bottom: 18px;
+      text-align: center;
+    }
+    .btn-camera {
+      display: inline-block;
+      width: 100%;
+      padding: 12px;
+      font-size: 0.98rem;
+      font-weight: bold;
+      color: #fff;
+      background-color: #28a745;
+      border-radius: 8px;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+    .btn-camera:active {
+      background-color: #218838;
+      transform: scale(0.99);
+    }
+    .ocr-status {
+      margin-top: 10px;
+      font-size: 0.85rem;
+      color: #444;
+      display: none;
+    }
+    .progress-bar-bg {
+      width: 100%;
+      height: 8px;
+      background-color: #e0e0e0;
+      border-radius: 4px;
+      overflow: hidden;
+      margin-top: 6px;
+    }
+    .progress-bar-fill {
+      height: 100%;
+      width: 0%;
+      background-color: #28a745;
+      transition: width 0.2s;
+    }
+    .ocr-candidates {
+      margin-top: 10px;
+      display: none;
+      text-align: left;
+    }
+    .ocr-candidates-title {
+      font-size: 0.78rem;
+      color: #666;
+      margin-bottom: 6px;
+    }
+    .chip-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .chip {
+      background-color: #e9f5ff;
+      color: #0056b3;
+      border: 1px solid #99caff;
+      border-radius: 16px;
+      padding: 4px 10px;
+      font-size: 0.85rem;
+      font-weight: bold;
+      cursor: pointer;
+    }
+    .chip:active {
+      background-color: #cce5ff;
+    }
+    .ocr-raw {
+      margin-top: 10px;
+      text-align: left;
+      display: none;
+    }
+    .ocr-raw summary {
+      font-size: 0.78rem;
+      color: #666;
+      cursor: pointer;
+    }
+    .ocr-raw pre {
+      background: #fff;
+      border: 1px solid #ddd;
+      border-radius: 6px;
+      padding: 8px;
+      font-size: 0.75rem;
+      white-space: pre-wrap;
+      word-break: break-all;
+      max-height: 140px;
+      overflow-y: auto;
+      margin: 6px 0 0 0;
+    }
+
     .form-group {
       margin-bottom: 18px;
     }
-    label {
+    label.field-label {
       display: block;
       font-size: 0.9rem;
       font-weight: bold;
@@ -43,16 +148,19 @@
     }
     input, select {
       width: 100%;
-      padding: 10px;
-      font-size: 1rem;
+      padding: 12px;
+      font-size: 16px;
       border: 1px solid #ccc;
-      border-radius: 6px;
-      box-sizing: border-box;
+      border-radius: 8px;
+      background-color: #fff;
+    }
+    input:focus, select:focus {
+      outline: none;
+      border-color: #007bff;
     }
     .group-table {
       width: 100%;
       border-collapse: collapse;
-      margin-bottom: 6px;
     }
     .group-table th {
       font-size: 0.8rem;
@@ -70,6 +178,7 @@
       color: #333;
       font-size: 0.95rem;
       white-space: nowrap;
+      width: 24%;
     }
     .input-with-unit {
       display: flex;
@@ -77,7 +186,7 @@
       gap: 4px;
     }
     .input-with-unit input {
-      padding: 8px;
+      padding: 10px 8px;
       text-align: right;
     }
     .input-with-unit span {
@@ -88,29 +197,30 @@
     .hint {
       font-size: 0.78rem;
       color: #777;
-      margin-top: 4px;
+      margin-top: 6px;
       line-height: 1.4;
     }
-    button {
+    .btn-primary {
       width: 100%;
-      padding: 12px;
-      font-size: 1rem;
+      padding: 14px;
+      font-size: 1.05rem;
       font-weight: bold;
       color: #fff;
       background-color: #007bff;
       border: none;
-      border-radius: 6px;
+      border-radius: 10px;
       cursor: pointer;
-      margin-top: 8px;
+      touch-action: manipulation;
     }
-    button:hover {
+    .btn-primary:active {
       background-color: #0056b3;
+      transform: scale(0.99);
     }
     .result {
-      margin-top: 24px;
+      margin-top: 22px;
       padding: 16px;
       background-color: #e9f5ff;
-      border-radius: 8px;
+      border-radius: 10px;
       display: none;
     }
     .result-title {
@@ -118,13 +228,13 @@
       font-weight: bold;
       color: #333;
       text-align: center;
-      margin-bottom: 12px;
+      margin-bottom: 10px;
     }
     .result-row {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding: 8px 0;
+      padding: 10px 0;
       border-bottom: 1px solid #cce5ff;
     }
     .result-row:last-of-type {
@@ -135,7 +245,7 @@
       color: #333;
     }
     .result-price {
-      font-size: 1.25rem;
+      font-size: 1.3rem;
       font-weight: bold;
       color: #0056b3;
     }
@@ -143,9 +253,48 @@
       font-size: 0.85rem;
       color: #555;
       text-align: center;
-      margin-top: 12px;
+      margin-top: 10px;
       padding-top: 10px;
       border-top: 1px dashed #99caff;
+    }
+    .share-buttons {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 14px;
+    }
+    .btn-line {
+      display: block;
+      width: 100%;
+      padding: 12px;
+      font-size: 0.98rem;
+      font-weight: bold;
+      color: #fff;
+      background-color: #06c755;
+      border: none;
+      border-radius: 8px;
+      text-align: center;
+      text-decoration: none;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+    .btn-line:active {
+      background-color: #05a546;
+    }
+    .btn-copy {
+      width: 100%;
+      padding: 10px;
+      font-size: 0.9rem;
+      font-weight: bold;
+      color: #0056b3;
+      background-color: #fff;
+      border: 1px solid #99caff;
+      border-radius: 8px;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+    .btn-copy:active {
+      background-color: #f0f8ff;
     }
   </style>
 </head>
@@ -153,14 +302,37 @@
 
 <div class="container">
   <h1>割り勘計算機</h1>
-  
-  <div class="form-group">
-    <label for="total">合計金額（円）</label>
-    <input type="number" id="total" placeholder="例: 15000" min="0">
+
+  <!-- レシート読み取りエリア -->
+  <div class="ocr-box">
+    <label for="receiptInput" class="btn-camera">📷 レシートを撮る / 画像を選ぶ</label>
+    <input type="file" id="receiptInput" accept="image/*" hidden>
+
+    <div class="ocr-status" id="ocrStatus">
+      <div id="ocrStatusText">画像を準備しています...</div>
+      <div class="progress-bar-bg">
+        <div class="progress-bar-fill" id="ocrProgress"></div>
+      </div>
+    </div>
+
+    <div class="ocr-candidates" id="ocrCandidates">
+      <div class="ocr-candidates-title">読み取った金額候補（タップで反映）：</div>
+      <div class="chip-list" id="chipList"></div>
+    </div>
+
+    <details class="ocr-raw" id="ocrRawBox">
+      <summary>読み取った文字を確認する</summary>
+      <pre id="ocrRawText"></pre>
+    </details>
   </div>
 
   <div class="form-group">
-    <label>メンバーと傾斜（負担割合）</label>
+    <label class="field-label" for="total">合計金額（円）</label>
+    <input type="number" id="total" inputmode="numeric" placeholder="例: 15000" min="0">
+  </div>
+
+  <div class="form-group">
+    <label class="field-label">メンバーと傾斜（負担割合）</label>
     <table class="group-table">
       <thead>
         <tr>
@@ -174,13 +346,13 @@
           <td class="group-name">多め</td>
           <td>
             <div class="input-with-unit">
-              <input type="number" id="people-high" value="0" min="0">
+              <input type="number" id="people-high" inputmode="numeric" value="0" min="0">
               <span>人</span>
             </div>
           </td>
           <td>
             <div class="input-with-unit">
-              <input type="number" id="weight-high" value="1.5" min="0" step="0.1">
+              <input type="number" id="weight-high" inputmode="decimal" value="1.5" min="0" step="0.1">
               <span>倍</span>
             </div>
           </td>
@@ -189,13 +361,13 @@
           <td class="group-name">普通</td>
           <td>
             <div class="input-with-unit">
-              <input type="number" id="people-normal" value="2" min="0">
+              <input type="number" id="people-normal" inputmode="numeric" value="2" min="0">
               <span>人</span>
             </div>
           </td>
           <td>
             <div class="input-with-unit">
-              <input type="number" id="weight-normal" value="1.0" min="0" step="0.1">
+              <input type="number" id="weight-normal" inputmode="decimal" value="1.0" min="0" step="0.1">
               <span>倍</span>
             </div>
           </td>
@@ -204,13 +376,13 @@
           <td class="group-name">少なめ</td>
           <td>
             <div class="input-with-unit">
-              <input type="number" id="people-low" value="0" min="0">
+              <input type="number" id="people-low" inputmode="numeric" value="0" min="0">
               <span>人</span>
             </div>
           </td>
           <td>
             <div class="input-with-unit">
-              <input type="number" id="weight-low" value="0.5" min="0" step="0.1">
+              <input type="number" id="weight-low" inputmode="decimal" value="0.5" min="0" step="0.1">
               <span>倍</span>
             </div>
           </td>
@@ -218,12 +390,12 @@
       </tbody>
     </table>
     <div class="hint">
-      ※倍率は自由に変更できます（例：0倍にすると「主役は無料」になります）
+      ※倍率は自由に変更できます（0倍にすると無料になります）
     </div>
   </div>
 
   <div class="form-group">
-    <label for="unit">端数の切り上げ単位</label>
+    <label class="field-label" for="unit">端数の切り上げ単位</label>
     <select id="unit">
       <option value="1">1円単位（ぴったり）</option>
       <option value="10">10円単位</option>
@@ -233,17 +405,225 @@
     </select>
   </div>
 
-  <button onclick="calculate()">計算する</button>
+  <button class="btn-primary" onclick="calculate()">計算する</button>
 
   <div class="result" id="result">
     <div class="result-title">1人あたりの支払額</div>
     <div id="result-list"></div>
     <div class="result-sub" id="remainder"></div>
+
+    <div class="share-buttons">
+      <a class="btn-line" id="lineShareBtn" href="#" target="_blank" rel="noopener noreferrer">LINEで送る</a>
+      <button class="btn-copy" id="copyBtn" onclick="copyResult()">結果をコピーする</button>
+    </div>
   </div>
 </div>
 
 <script>
+  let lastShareText = '';
+
+  // ファイル選択時にOCRを実行
+  const receiptInput = document.getElementById('receiptInput');
+  receiptInput.addEventListener('click', function() {
+    this.value = '';
+  });
+  receiptInput.addEventListener('change', async function(e) {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    const statusEl = document.getElementById('ocrStatus');
+    const statusTextEl = document.getElementById('ocrStatusText');
+    const progressEl = document.getElementById('ocrProgress');
+    const candidatesEl = document.getElementById('ocrCandidates');
+    const rawBoxEl = document.getElementById('ocrRawBox');
+
+    statusEl.style.display = 'block';
+    candidatesEl.style.display = 'none';
+    rawBoxEl.style.display = 'none';
+    progressEl.style.width = '5%';
+    statusTextEl.textContent = '画像を読み取りやすい形に整えています...';
+
+    let worker = null;
+    try {
+      // スマホの高解像度写真を縮小・白黒強調して精度と速度を上げる
+      const processedDataUrl = await preprocessImage(file);
+
+      statusTextEl.textContent = '文字認識エンジンを準備中（初回のみ数秒かかります）...';
+      worker = await Tesseract.createWorker('jpn+eng', 1, {
+        logger: m => {
+          if (m.status === 'loading language traineddata') {
+            statusTextEl.textContent = '日本語データをダウンロード中...';
+            progressEl.style.width = Math.max(15, Math.round(m.progress * 40)) + '%';
+          } else if (m.status === 'recognizing text') {
+            const pct = Math.round(m.progress * 100);
+            statusTextEl.textContent = `レシートを読み取り中... ${pct}%`;
+            progressEl.style.width = Math.max(40, pct) + '%';
+          }
+        }
+      });
+
+      const { data: { text } } = await worker.recognize(processedDataUrl);
+      progressEl.style.width = '100%';
+
+      // 生テキストを表示用に保存
+      document.getElementById('ocrRawText').textContent = text.trim() || '(文字を読み取れませんでした)';
+      rawBoxEl.style.display = 'block';
+
+      // 合計金額と候補を抽出
+      const { bestAmount, candidates } = extractTotalFromReceipt(text);
+
+      if (bestAmount !== null) {
+        document.getElementById('total').value = bestAmount;
+        statusTextEl.textContent = `読み取り完了！ ${bestAmount.toLocaleString()}円 を入力しました（違う場合は修正してください）`;
+      } else {
+        statusTextEl.textContent = '合計金額を自動判定できませんでした。手入力するか下の候補をご確認ください。';
+      }
+
+      // 候補チップを表示
+      if (candidates.length > 0) {
+        const chipList = document.getElementById('chipList');
+        chipList.innerHTML = '';
+        candidates.forEach(amount => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'chip';
+          btn.textContent = amount.toLocaleString() + '円';
+          btn.onclick = () => {
+            document.getElementById('total').value = amount;
+          };
+          chipList.appendChild(btn);
+        });
+        candidatesEl.style.display = 'block';
+      }
+
+    } catch (err) {
+      console.error(err);
+      statusTextEl.textContent = '読み取りに失敗しました。明るい場所で撮り直すか、手入力してください。';
+    } finally {
+      if (worker) {
+        await worker.terminate();
+      }
+    }
+  });
+
+  // 画像をリサイズ＆コントラスト強調する関数
+  function preprocessImage(file) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      const url = URL.createObjectURL(file);
+      img.onload = () => {
+        URL.revokeObjectURL(url);
+        const MAX_SIZE = 1200;
+        let width = img.width;
+        let height = img.height;
+
+        if (width > MAX_SIZE || height > MAX_SIZE) {
+          if (width > height) {
+            height = Math.round((height * MAX_SIZE) / width);
+            width = MAX_SIZE;
+          } else {
+            width = Math.round((width * MAX_SIZE) / height);
+            height = MAX_SIZE;
+          }
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, width, height);
+
+        // グレースケール化とコントラスト強調
+        const imageData = ctx.getImageData(0, 0, width, height);
+        const data = imageData.data;
+        const contrast = 1.35;
+        for (let i = 0; i < data.length; i += 4) {
+          const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+          let adjusted = ((gray - 128) * contrast) + 128;
+          adjusted = Math.max(0, Math.min(255, adjusted));
+          data[i] = data[i + 1] = data[i + 2] = adjusted;
+        }
+        ctx.putImageData(imageData, 0, 0);
+
+        resolve(canvas.toDataURL('image/jpeg', 0.9));
+      };
+      img.onerror = reject;
+      img.src = url;
+    });
+  }
+
+  // レシートテキストから合計金額を推測する関数
+  function extractTotalFromReceipt(rawText) {
+    // 全角数字・記号を半角に正規化
+    let text = rawText.replace(/[０-９]/g, s => String.fromCharCode(s.charCodeAt(0) - 0xFEE0));
+    text = text.replace(/[，]/g, ',').replace(/[￥]/g, '¥');
+
+    const lines = text.split(/\r?\n/);
+    const ignorePattern = /お釣|釣銭|おつり|お預|預り|預かり|TEL|電話|FAX|〒|No\.|レジ|伝票|ポイント|残高/i;
+    const totalKeyPattern = /税込合計|お買上計|お会計|請求金額|合\s*計|現\s*計|クレジット/;
+    const subKeyPattern = /小\s*計|計/;
+
+    let priority1 = []; // 「合計」行から見つかった金額
+    let priority2 = []; // 「小計・計」行から見つかった金額
+    let others = [];    // その他の行の金額
+
+    for (const rawLine of lines) {
+      // 日付・時刻・電話番号っぽい文字列を除去
+      let line = rawLine
+        .replace(/\d{2,4}[\/\-\.年]\d{1,2}[\/\-\.月]\d{1,2}日?/g, ' ')
+        .replace(/\d{1,2}:\d{2}/g, ' ')
+        .replace(/0\d{1,4}-\d{1,4}-\d{3,4}/g, ' ');
+
+      if (ignorePattern.test(line)) continue;
+
+      // カンマ前後の不自然な空白を詰める（例: "12, 340" -> "12,340"）
+      line = line.replace(/,\s+/g, ',');
+
+      // 金額らしい数値を抽出（3桁〜7桁、カンマ区切り対応）
+      const matches = line.match(/(?:¥\s*)?(?:\d{1,3}(?:,\d{3})+|\d{3,6})(?:\s*円)?/g);
+      if (!matches) continue;
+
+      const amounts = [];
+      for (const m of matches) {
+        // 郵便番号や長いコード類を除外しつつ数値化
+        const num = parseInt(m.replace(/[^\d]/g, ''), 10);
+        if (!isNaN(num) && num >= 100 && num <= 500000) {
+          amounts.push(num);
+        }
+      }
+      if (amounts.length === 0) continue;
+
+      const maxInLine = Math.max(...amounts);
+      if (totalKeyPattern.test(line)) {
+        priority1.push(maxInLine);
+      } else if (subKeyPattern.test(line)) {
+        priority2.push(maxInLine);
+      } else {
+        others.push(...amounts);
+      }
+    }
+
+    let bestAmount = null;
+    if (priority1.length > 0) {
+      bestAmount = Math.max(...priority1);
+    } else if (priority2.length > 0) {
+      bestAmount = Math.max(...priority2);
+    } else if (others.length > 0) {
+      bestAmount = Math.max(...others);
+    }
+
+    // 候補を重複なしで大きい順に最大5件までまとめる
+    const allSet = new Set([...priority1, ...priority2, ...others]);
+    const candidates = Array.from(allSet).sort((a, b) => b - a).slice(0, 5);
+
+    return { bestAmount, candidates };
+  }
+
   function calculate() {
+    if (document.activeElement) {
+      document.activeElement.blur();
+    }
+
     const total = parseInt(document.getElementById('total').value, 10);
     const unit = parseInt(document.getElementById('unit').value, 10);
 
@@ -291,16 +671,15 @@
       return;
     }
 
-    // 1倍率あたりの基準額を計算
     const basePrice = totalWeight > 0 ? total / totalWeight : 0;
-
     let collected = 0;
     const resultListEl = document.getElementById('result-list');
     resultListEl.innerHTML = '';
 
+    const shareLines = [`【割り勘結果】\n合計：${total.toLocaleString()}円`];
+
     for (const g of groups) {
       const rawPrice = basePrice * g.weight;
-      // 浮動小数点の誤差対策をして指定単位で切り上げ
       const perPerson = rawPrice === 0 ? 0 : Math.ceil((rawPrice / unit) - 1e-9) * unit;
       collected += perPerson * g.people;
 
@@ -311,6 +690,8 @@
         <span class="result-price">${perPerson.toLocaleString()}円</span>
       `;
       resultListEl.appendChild(row);
+
+      shareLines.push(`・${g.name}（${g.people}人）：1人 ${perPerson.toLocaleString()}円`);
     }
 
     const remainder = collected - total;
@@ -322,7 +703,27 @@
       remainderEl.textContent = `合計 ${collected.toLocaleString()}円 で、ぴったり割り切れました！`;
     }
 
+    lastShareText = shareLines.join('\n');
+
+    // LINE共有URLを更新
+    const lineBtn = document.getElementById('lineShareBtn');
+    lineBtn.href = 'https://line.me/R/share?text=' + encodeURIComponent(lastShareText);
+
+    document.getElementById('copyBtn').textContent = '結果をコピーする';
     document.getElementById('result').style.display = 'block';
+  }
+
+  function copyResult() {
+    if (!lastShareText) return;
+    navigator.clipboard.writeText(lastShareText).then(() => {
+      const btn = document.getElementById('copyBtn');
+      btn.textContent = 'コピーしました！';
+      setTimeout(() => {
+        btn.textContent = '結果をコピーする';
+      }, 2000);
+    }).catch(() => {
+      alert('コピーに失敗しました。');
+    });
   }
 </script>
 
